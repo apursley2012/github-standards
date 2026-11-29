@@ -1,0 +1,288 @@
+
+name: Shared formatting check
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  format-check:
+    name: Verify code formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Install and configure formatter
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TOOL="$(mktemp -d)"
+          echo "TOOL=$TOOL" >> "$GITHUB_ENV"
+
+          npm install \
+            --prefix "$TOOL" \
+            --ignore-scripts \
+            --no-audit \
+            --no-fund \
+            --save-exact \
+            prettier@3.6.2
+
+          cat > "$TOOL/config.json" <<'JSON'
+          {
+            "printWidth": 80,
+            "tabWidth": 2,
+            "useTabs": false,
+            "semi": true,
+            "singleQuote": true,
+            "trailingComma": "es5",
+            "endOfLine": "lf",
+            "htmlWhitespaceSensitivity": "css",
+            "proseWrap": "preserve"
+          }
+          JSON
+
+      - name: Verify shared formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          tool = pathlib.Path(os.environ["TOOL"])
+          prettier = tool / "node_modules/.bin/prettier"
+          config = tool / "config.json"
+
+          supported_extensions = {
+              ".html",
+              ".css",
+              ".scss",
+              ".js",
+              ".jsx",
+              ".mjs",
+              ".cjs",
+              ".ts",
+              ".tsx",
+              ".json",
+              ".yaml",
+              ".yml",
+              ".md",
+          }
+
+          excluded_directories = {
+              "vendor",
+              "node_modules",
+              "dist",
+              "build",
+              "coverage",
+              "licenses",
+              "third-party",
+              "third_party",
+          }
+
+          excluded_prefixes = (
+              "license",
+              "licence",
+              "notice",
+              "third-party",
+              "third_party",
+          )
+
+          excluded_suffixes = (
+              ".min.js",
+              ".min.css",
+              ".lock.json",
+          )
+
+          excluded_filenames = {
+              "package-lock.json",
+              "npm-shrinkwrap.json",
+          }
+
+          header = re.compile(
+              rb"(?m)^[ \t]*(?:<!--|/\*)[^\n]*\n"
+              rb"[\s\S]*?(?:-->|\*/)[ \t]*(?=\r?$)"
+          )
+
+          formatting_issues = []
+          header_issues = []
+          formatter_errors = []
+          checked_files = 0
+          skipped_files = 0
+
+          tracked_files = subprocess.check_output(
+              ["git", "ls-files", "-z"]
+          ).split(b"\0")
+
+          for raw in tracked_files:
+              if not raw:
+                  continue
+
+              path = pathlib.Path(os.fsdecode(raw))
+              name = path.name.lower()
+
+              if (
+                  not path.is_file()
+                  or path.is_symlink()
+                  or path.suffix.lower() not in supported_extensions
+              ):
+                  skipped_files += 1
+                  continue
+
+              if (
+                  any(
+                      part.lower() in excluded_directories
+                      for part in path.parts[:-1]
+                  )
+                  or name.startswith(excluded_prefixes)
+                  or name.endswith(excluded_suffixes)
+                  or name in excluded_filenames
+              ):
+                  skipped_files += 1
+                  continue
+
+              original = path.read_bytes()
+
+              if b"\0" in original:
+                  skipped_files += 1
+                  continue
+
+              match = header.search(original[:8192])
+
+              protected = (
+                  match.group()
+                  if match
+                  and b"Author:" in match.group()
+                  and b"Copyright" in match.group()
+                  else None
+              )
+
+              if (
+                  b"Author:" in original[:8192]
+                  and b"Copyright" in original[:8192]
+                  and protected is None
+              ):
+                  print(f"Unrecognized protected header: {path}")
+                  header_issues.append(str(path))
+                  skipped_files += 1
+                  continue
+
+              if protected and any(
+                  len(line.decode("utf-8")) != 80
+                  for line in protected.splitlines()
+              ):
+                  print(f"Incorrect header width: {path}")
+                  header_issues.append(str(path))
+
+              result = subprocess.run(
+                  [
+                      str(prettier),
+                      "--config",
+                      str(config),
+                      "--",
+                      str(path),
+                  ],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+              )
+
+              if result.returncode != 0:
+                  formatter_errors.append(str(path))
+                  print(
+                      result.stderr.decode(
+                          "utf-8",
+                          errors="replace"
+                      )
+                  )
+                  continue
+
+              formatted = result.stdout
+
+              if protected:
+                  match = header.search(formatted[:8192])
+
+                  if (
+                      not match
+                      or b"Author:" not in match.group()
+                  ):
+                      formatter_errors.append(str(path))
+                      print(f"Cannot restore header: {path}")
+                      continue
+
+                  formatted = (
+                      formatted[:match.start()]
+                      + protected
+                      + formatted[match.end():]
+                  )
+
+              checked_files += 1
+
+              if original != formatted:
+                  formatting_issues.append(str(path))
+                  print(f"Formatting required: {path}")
+
+          print("\nFormatting verification summary")
+          print(f"Files checked: {checked_files}")
+          print(f"Files skipped: {skipped_files}")
+          print(f"Formatting issues: {len(formatting_issues)}")
+          print(f"Header issues: {len(header_issues)}")
+          print(f"Formatter errors: {len(formatter_errors)}")
+
+          if formatting_issues:
+              print("\nFiles requiring formatting:")
+              for path in formatting_issues:
+                  print(f"  - {path}")
+
+          if header_issues:
+              print("\nFiles requiring header review:")
+              for path in header_issues:
+                  print(f"  - {path}")
+
+          if formatter_errors:
+              print("\nFiles with formatter errors:")
+              for path in formatter_errors:
+                  print(f"  - {path}")
+
+          if formatting_issues or header_issues or formatter_errors:
+              sys.exit(1)
+
+          print("\nAll formatting checks passed.")
+          PY
+
+      - name: Verify repository remains unchanged
+        if: always()
+        shell: bash
+        run: |
+          if ! git diff --quiet HEAD; then
+            echo "::error::Formatting verification modified files."
+            git diff --stat HEAD
+            exit 1
+          fi
+
+      - name: Clean up formatter installation
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${TOOL:-}" && -d "$TOOL" ]]; then
+            rm -rf -- "$TOOL"
+          fi
